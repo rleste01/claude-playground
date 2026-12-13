@@ -2,26 +2,45 @@
 
 import os
 from typing import Optional, List, Dict
+
+import anthropic
 from anthropic import Anthropic
+
+
+# Single place to change the default Claude model for the whole suite.
+# Override order: CLAUDE_MODEL environment variable > explicit `model`
+# argument (config.yaml `ai.model`) > this default.
+DEFAULT_MODEL = "claude-opus-5-5"
+MODEL_ENV_VAR = "CLAUDE_MODEL"
+
+
+def resolve_model(model: Optional[str] = None) -> str:
+    """Return the Claude model id to use."""
+    return os.getenv(MODEL_ENV_VAR) or model or DEFAULT_MODEL
+
+
+class AIHelperError(RuntimeError):
+    """Raised when a Claude API call fails, with a readable explanation."""
 
 
 class AIHelper:
     """Helper class for AI-powered content generation and analysis."""
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "claude-3-5-sonnet-20241022"):
+    def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         """
         Initialize AI helper.
 
         Args:
             api_key: Anthropic API key (defaults to env var)
-            model: Model to use for generation
+            model: Model to use (CLAUDE_MODEL env var wins if set; falls back
+                to DEFAULT_MODEL)
         """
         self.api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
         if not self.api_key:
             raise ValueError("ANTHROPIC_API_KEY must be set")
 
         self.client = Anthropic(api_key=self.api_key)
-        self.model = model
+        self.model = resolve_model(model)
 
     def generate(self, prompt: str, max_tokens: int = 4000, system: Optional[str] = None) -> str:
         """
@@ -34,6 +53,9 @@ class AIHelper:
 
         Returns:
             Generated text
+
+        Raises:
+            AIHelperError: if the API call fails or returns no text.
         """
         messages = [{"role": "user", "content": prompt}]
 
@@ -46,8 +68,56 @@ class AIHelper:
         if system:
             kwargs["system"] = system
 
-        response = self.client.messages.create(**kwargs)
-        return response.content[0].text
+        try:
+            response = self.client.messages.create(**kwargs)
+        except anthropic.NotFoundError as e:
+            raise AIHelperError(
+                f"Claude model '{self.model}' was not found (404). "
+                f"Set {MODEL_ENV_VAR} or `ai.model` in config.yaml to a current "
+                f"model id such as '{DEFAULT_MODEL}'. API said: {e.message}"
+            ) from e
+        except anthropic.AuthenticationError as e:
+            raise AIHelperError(
+                "Anthropic rejected the API key (401). Check ANTHROPIC_API_KEY."
+            ) from e
+        except anthropic.PermissionDeniedError as e:
+            raise AIHelperError(
+                f"This API key can't use model '{self.model}' (403): {e.message}"
+            ) from e
+        except anthropic.BadRequestError as e:
+            raise AIHelperError(
+                f"Claude rejected the request for model '{self.model}' (400): {e.message}"
+            ) from e
+        except anthropic.RateLimitError as e:
+            raise AIHelperError(
+                "Still rate limited by the Anthropic API after retries (429). "
+                "Wait a minute and run again."
+            ) from e
+        except anthropic.APIStatusError as e:
+            raise AIHelperError(
+                f"Anthropic API error {e.status_code} for model '{self.model}': {e.message}"
+            ) from e
+        except anthropic.APIConnectionError as e:
+            raise AIHelperError(
+                "Could not reach the Anthropic API. Check your network connection."
+            ) from e
+
+        if response.stop_reason == "refusal":
+            details = getattr(response, "stop_details", None)
+            reason = getattr(details, "explanation", None) or "no explanation given"
+            raise AIHelperError(f"Claude declined this request: {reason}")
+
+        # Newer models can return thinking blocks before the text, so collect
+        # only the text blocks instead of assuming content[0] is text.
+        text = "".join(b.text for b in response.content if b.type == "text")
+        if not text:
+            raise AIHelperError(
+                f"Claude returned no text (stop_reason={response.stop_reason}). "
+                "Try raising max_tokens."
+            )
+        if response.stop_reason == "max_tokens":
+            print(f"   ⚠️  Claude hit max_tokens ({max_tokens}); output may be cut off.")
+        return text
 
     def analyze_funnel(self, funnel_html: str, funnel_url: str) -> Dict:
         """

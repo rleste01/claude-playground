@@ -30,7 +30,7 @@ class ProductArbitrageOrchestrator:
             self.config = self._default_config()
 
         # Initialize modules
-        self.ai_helper = AIHelper()
+        self.ai_helper = AIHelper(model=self.config.get('ai', {}).get('model'))
         self.ad_monitor = AdMonitor(
             min_days_running=self.config.get('ad_monitoring', {}).get('min_days_running', 14)
         )

@@ -9,6 +9,7 @@ import argparse
 import sys
 import os
 from product_arbitrage_suite import ProductArbitrageOrchestrator, MarketAnalyzer
+from product_arbitrage_suite.utils.ai_helper import AIHelperError
 
 
 def print_banner():
@@ -192,7 +193,11 @@ def main():
         sys.exit(1)
 
     # Run command
-    args.func(args)
+    try:
+        args.func(args)
+    except AIHelperError as e:
+        print(f"\n❌ Claude API error: {e}\n")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
